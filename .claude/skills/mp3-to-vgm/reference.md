@@ -1,8 +1,10 @@
 # VGM + AY-3-8910 reference
 
-Technical detail for editing `mp3_to_vgm/vgm.py` and `mp3_to_vgm/ay.py`.
+Technical detail for editing `mp3_to_vgm/vgm.py`, `mp3_to_vgm/ay.py`,
+`mp3_to_vgm/transcribe.py` and `mp3_to_vgm/separate.py`.
 Sources: [VGM Specification](https://vgmrips.net/wiki/VGM_Specification),
-[AY-3-8910 datasheet](https://f.rdw.se/AY-3-8910-datasheet.pdf).
+[AY-3-8910 datasheet](https://f.rdw.se/AY-3-8910-datasheet.pdf),
+[Demucs](https://github.com/adefossez/demucs).
 
 ## VGM container (v1.51, little-endian)
 
@@ -66,6 +68,58 @@ freq = clock / (16 * period)   =>   period = round(clock / (16 * freq))
   `volume()` maps a chosen floor (default −36 dB) → level 1 and 0 dBFS → level
   15; quieter than the floor → level 0 (silent).
 
+## Stem separation (`separate.py`, used by `--separate`)
+
+Demucs `htdemucs` returns four stems; `model.sources` orders them
+`['drums', 'bass', 'other', 'vocals']`. They map to the chip as:
+
+| Stem | Chip target | How |
+| --- | --- | --- |
+| vocals | lead tone voice (first free channel) | monophonic dominant peak, 80–4000 Hz |
+| other | remaining tone voices | polyphonic peak-pick + voice continuity, 55–5000 Hz |
+| bass | lowest tone voice | monophonic dominant peak, 28–520 Hz (low-clamped) |
+| drums | noise generator (R6 + mixer) | gated; see below |
+
+The plan is **adaptive** (`transcribe.transcribe_stems`): a stem is only used if
+its total energy clears a presence threshold, so an instrumental (silent vocals
+stem) falls back to `other` covering both lead and harmony. Each melodic stem is
+amplitude-normalised against **its own** loudest bin, so a quiet bass still gets
+a fair share of the 16-level volume range. Output is the same `Frame` list
+(from `ay.py`) the mix path produces — `RegisterFile`/`VgmWriter` are unchanged.
+
+### Noise gating (kit detection)
+
+Demucs always emits a drums stem; on a kit-less acoustic track it is just
+breath/bow/bleed. Normalising it against its own max (as melodic stems are)
+would turn that bleed into constant noise. Constants live at the top of
+`transcribe.py`:
+
+- `DRUMS_PRESENCE_FRAC` (0.08) — **global**: drums must be ≥8% of whole-mix
+  energy or noise is disabled entirely. This is what kills the hiss on acoustic
+  tracks. (Real bug: an acoustic trio came out as 12015/12127 noise frames.)
+- `NOISE_RATIO_THRESH` (0.18) — per-frame: drums must dominate ≥18% of that
+  frame's summed-stem energy.
+- `NOISE_AMP_THRESH` (0.10) — per-frame: relative broadband floor.
+- `NOISE_ONSET_FRAC` (0.15) — per-frame: must sit on a drums-stem onset.
+
+The CLI logs `drums share of mix = X%`; check it first when drums are
+missing/over-present.
+
+### Demucs install gotchas (demucs 4.0.1 / torch 2.12)
+
+`separate.py` deliberately avoids two breakages by going low-level
+(`get_model` → `apply_model` → write stems with `soundfile`):
+
+- **No `demucs.api`** in this build — that module doesn't exist; use
+  `demucs.pretrained.get_model` + `demucs.apply.apply_model` +
+  `demucs.separate.load_track`.
+- **`torchaudio.save` needs TorchCodec** in torch 2.12 (the demucs CLI fails
+  with `ImportError: TorchCodec is required`). Writing stems with `soundfile`
+  sidesteps it. The normalisation must match the CLI: subtract mix mean, divide
+  by std before `apply_model`, then scale back.
+
+Device auto-detect: prefer `mps` (Apple Silicon), else `cuda`, else `cpu`.
+
 ## Verification snippet (parse a written .vgm back)
 
 ```python
@@ -98,4 +152,8 @@ while i < len(blob):
   is true only when all three noise channels are enabled. Use `!= 0x38`.
 - **Feature-array length mismatch.** `librosa.onset.onset_strength` can return a
   different column count than the STFT; `audio.py._fit_length` aligns them. Keep
-  every per-frame feature on the same `hop_length`.
+  every per-frame feature on the same `hop_length`. In stem mode also slice
+  every stem's per-frame arrays to the shared `n = min(n_frames)`.
+- **Drums stem ≠ drums.** Demucs emits a drums stem even when there is no kit;
+  it is bleed/breath. Gate noise on the stem's share of the *whole mix*, not its
+  own max, or kit-less tracks become constant hiss (see noise gating above).

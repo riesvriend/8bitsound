@@ -13,7 +13,7 @@ import sys
 from . import DEFAULT_FPS, MSX_AY_CLOCK, __version__
 from .audio import analyze, load_audio
 from .ay import RegisterFile
-from .transcribe import transcribe
+from .transcribe import transcribe, transcribe_stems
 from .vgm import VgmWriter
 
 
@@ -55,7 +55,43 @@ def self_check(path: str) -> bool:
     check(ay_clock > 0, f"AY8910 clock = {ay_clock}")
     check(data_off == 0x100, f"data offset = 0x{data_off:X}")
     check(blob[-1] == 0x66, "stream ends with 0x66")
+    print(f"  [verify] {parse_verify(blob)}")
     return ok
+
+
+def parse_verify(blob: bytes) -> str:
+    """Replay the command stream and report a musical sanity summary.
+
+    Decodes channel A's first audible tone period back to a frequency and counts
+    noise frames — confirms the transcription is sensible, not just structurally
+    valid. Mixer enable bits are active LOW: noise is on when (R7 & 0x38) != 0x38.
+    """
+    i = struct.unpack_from("<I", blob, 0x34)[0] + 0x34
+    clock = struct.unpack_from("<I", blob, 0x74)[0]
+    regs = [0] * 14
+    regs[7] = 0x3F
+    frames = noise_frames = 0
+    first_a = None
+    while i < len(blob):
+        op = blob[i]
+        if op == 0xA0:
+            regs[blob[i + 1]] = blob[i + 2]
+            i += 3
+        elif op in (0x62, 0x63) or op == 0x61:
+            if not (regs[7] & 1) and regs[8] & 0xF and first_a is None:
+                p = regs[0] | ((regs[1] & 0xF) << 8)
+                if p:
+                    first_a = clock / (16 * p)
+            if (regs[7] & 0x38) != 0x38:
+                noise_frames += 1
+            frames += 1
+            i += 3 if op == 0x61 else 1
+        elif op == 0x66:
+            break
+        else:
+            i += 1
+    fa = f"{first_a:.1f} Hz" if first_a else "none"
+    return f"{frames} frames, first audible ch-A note {fa}, {noise_frames} noise frames"
 
 
 def main(argv=None) -> int:
@@ -70,6 +106,12 @@ def main(argv=None) -> int:
     p.add_argument("--max-voices", type=int, default=3, help="max simultaneous tone channels (1-3)")
     p.add_argument("--no-noise", action="store_true", help="disable percussion -> noise generator")
     p.add_argument("--gain", type=float, default=1.0, help="volume scaling before quantisation")
+    p.add_argument("--separate", action="store_true",
+                   help="split into stems (vocals/bass/other/drums) with Demucs and "
+                        "map each to its own AY voice (best quality; needs the demucs extra)")
+    p.add_argument("--demucs-model", default="htdemucs", help="Demucs model name (--separate)")
+    p.add_argument("--demucs-device", default=None,
+                   help="torch device for Demucs: mps|cpu|cuda (auto-detected if omitted)")
     p.add_argument("--no-vgz", action="store_true", help="do not also write a gzipped .vgz")
     p.add_argument("--self-check", action="store_true", help="validate the written .vgm header")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -78,18 +120,40 @@ def main(argv=None) -> int:
     out_vgm = args.output or (os.path.splitext(args.input)[0] + ".vgm")
     max_voices = max(1, min(3, args.max_voices))
 
-    print(f"Loading {args.input} ...")
-    y = load_audio(args.input, sr=44100)
-    analysis = analyze(y, sr=44100, fps=args.fps)
-    print(f"  {analysis.duration:.1f}s, {analysis.n_frames} frames @ {args.fps} fps")
+    if args.separate:
+        from .separate import separate_stems
 
-    print("Transcribing to 3 AY voices + noise ...")
-    frames = transcribe(
-        analysis,
-        max_voices=max_voices,
-        use_noise=not args.no_noise,
-        gain=args.gain,
-    )
+        print(f"Separating {args.input} into stems ...")
+        stem_paths = separate_stems(
+            args.input, out_vgm,
+            model=args.demucs_model, device=args.demucs_device,
+        )
+        stems = {
+            name: analyze(load_audio(p, sr=44100), sr=44100, fps=args.fps)
+            for name, p in stem_paths.items()
+        }
+        n_frames = min(a.n_frames for a in stems.values())
+        print(f"  {n_frames} frames @ {args.fps} fps across {len(stems)} stems")
+        print("Transcribing stems to 3 AY voices + noise ...")
+        frames = transcribe_stems(
+            stems,
+            max_voices=max_voices,
+            use_noise=not args.no_noise,
+            gain=args.gain,
+        )
+    else:
+        print(f"Loading {args.input} ...")
+        y = load_audio(args.input, sr=44100)
+        analysis = analyze(y, sr=44100, fps=args.fps)
+        print(f"  {analysis.duration:.1f}s, {analysis.n_frames} frames @ {args.fps} fps")
+
+        print("Transcribing to 3 AY voices + noise ...")
+        frames = transcribe(
+            analysis,
+            max_voices=max_voices,
+            use_noise=not args.no_noise,
+            gain=args.gain,
+        )
 
     writer = build_vgm(frames, clock=args.clock, fps=args.fps)
     vgm_size = writer.save(out_vgm)
